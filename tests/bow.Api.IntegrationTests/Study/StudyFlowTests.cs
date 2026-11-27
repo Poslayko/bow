@@ -9,8 +9,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Telegram.Bot.Types;
-using Telegram.Bot.Types.Enums;
 
 namespace bow.Api.IntegrationTests.Study;
 
@@ -54,35 +52,15 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
 
         var db = TestDatabase.GetService<AppDbContext>(scope);
 
-        var update = new Update
-        {
-            Id = 123456789,
-            Message = new Message
-            {
-                Id = 42,
-                From = new Telegram.Bot.Types.User
-                {
-                    Id = 1234567890,
-                    IsBot = false,
-                    FirstName = "Alex",
-                    Username = "alex",
-                    LanguageCode = "ru"
-                },
-                Chat = new Chat
-                {
-                    Id = 1223334444,
-                    Type = ChatType.Private,
-                    FirstName = "Alex",
-                    Username = "alex"
-                },
-                Date = DateTime.UtcNow,
-                Text = "Hello"
-            }
-        };
+        var telegramId = 1223334444;
+        var userName = "Alex";
+        var update = TelegramUpdates.Message("Hello", telegramId, userName);
 
         var response = await _client.PostAsJsonAsync("/api/v1/telegram/webhook", update);
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.NotNull(update.Message);
+        Assert.NotNull(update.Message.From);
         Assert.False(await db.Users.AnyAsync(
             x => x.TelegramAccount != null 
             && x.TelegramAccount.TelegramId == update.Message.From.Id
@@ -212,7 +190,7 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
     }
 
     [Fact]
-    public async Task SettingLearningLanguage_InvalidCallbackQuery_ResendLearningSelection()
+    public async Task SettingLearningLanguage_InvalidCallback_IgnoresAndKeepsState()
     {
         var scope = _factory.Services.CreateScope();
 
@@ -394,44 +372,62 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
         Assert.NotNull(telegramAccount);
         Assert.NotNull(telegramAccount.User);
 
-        var userVocabularyProcess = await db.UserVocabularyProgresses
+        var userVocabularyProgress = await db.UserVocabularyProgresses
             .SingleAsync(x => x.UserId == telegramAccount.UserId);
 
-        var originalNextReviewAt = userVocabularyProcess.NextReviewAt;
+        var originalProcessStage = userVocabularyProgress.Stage;
+        var originalNextReviewAt = userVocabularyProgress.NextReviewAt;
+        var originalLastReviewAt = userVocabularyProgress.LastReviewedAt;
 
-        Assert.NotNull(userVocabularyProcess);
-        Assert.Null(userVocabularyProcess.LastReviewedAt);
-        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, userVocabularyProcess.Status);
-        Assert.Equal(_sender.Messages[6].Text, userVocabularyProcess.VocabularyItem.Text); 
+        Assert.NotNull(userVocabularyProgress);
+        Assert.Null(userVocabularyProgress.LastReviewedAt);
+        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, userVocabularyProgress.Status);
+        Assert.Equal(_sender.Messages[6].Text, userVocabularyProgress.VocabularyItem.Text); 
         Assert.Equal(TelegramUserState.SubmitAnswer, telegramAccount.State);
+        Assert.Equal(LearningStage.NotStarted, originalProcessStage);
 
         var updateWithStopLearning = TelegramUpdates.Message("🚫 Stop learning new items");
 
         var _response6 = await _client.PostAsJsonAsync("/api/v1/telegram/webhook",
             updateWithStopLearning);
 
-        await db.Entry(telegramAccount).ReloadAsync();
+        var telegarmAccountIntermidiateState = await db.TelegramAccounts
+            .AsNoTracking()
+            .Where(telegarmAccount => telegarmAccount.TelegramId == telegramId)
+            .Include(TelegramAccount => TelegramAccount.User)
+            .SingleOrDefaultAsync(); 
 
-        Assert.Equal(TelegramUserState.ChoosingInMenu, telegramAccount.State);
+        Assert.NotNull(telegarmAccountIntermidiateState);
+        Assert.Equal(TelegramUserState.ChoosingInMenu, 
+            telegarmAccountIntermidiateState.State);
 
         var _response7 = await _client.PostAsJsonAsync("/api/v1/telegram/webhook",
             updateWithStartLearning);
 
         var userVocabularyProgresses = await db.UserVocabularyProgresses
+            .AsNoTracking()
             .Where(x => x.UserId == telegramAccount.UserId)
             .ToListAsync();
 
-        await db.Entry(telegramAccount).ReloadAsync();
+        var telegramAccountReloaded = await db.TelegramAccounts
+            .AsNoTracking()
+            .Where(telegramAccount => telegramAccount.TelegramId == telegramId)
+            .Include(TelegramAccount => TelegramAccount.User)
+            .SingleOrDefaultAsync();
 
-        Assert.Equal(TelegramUserState.SubmitAnswer, telegramAccount.State);
+        Assert.NotNull(telegramAccountReloaded);
+        Assert.Equal(TelegramUserState.SubmitAnswer, telegramAccountReloaded.State);
 
         Assert.NotNull(userVocabularyProgresses);
         Assert.Single(userVocabularyProgresses);
-        Assert.Equal(userVocabularyProcess.VocabularyItem.Text, _sender.Messages[6].Text);
-        Assert.Equal(userVocabularyProcess.Id, userVocabularyProgresses[0].Id);
-        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, userVocabularyProcess.Status);
+        Assert.Equal(userVocabularyProgress.VocabularyItem.Text, _sender.Messages[9].Text);
+        Assert.Equal(userVocabularyProgress.Id, userVocabularyProgresses[0].Id);
+        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, 
+            userVocabularyProgresses[0].Status);
         Assert.Equal(LearningStage.NotStarted, userVocabularyProgresses[0].Stage);
         Assert.Equal(originalNextReviewAt, userVocabularyProgresses[0].NextReviewAt);
+        Assert.Equal(originalLastReviewAt, userVocabularyProgresses[0].LastReviewedAt);
+        Assert.Equal(originalProcessStage, userVocabularyProgresses[0].Stage);
     }
 
     [Fact]
@@ -810,12 +806,14 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
 
         Assert.Equal("SendLearningLevelSelectionAsync", _sender.Messages[3].Text);
 
+        var countedMessages = _sender.Messages.Count;
+
         var updateWithLearningLanguage2 = TelegramUpdates.MessageWithPressedButton(
             userName: userName, telegramId: telegramId, callbackData: "learning-language:en"
         );
-
         
         var user = await db.Users
+            .AsNoTracking()
             .Include(x => x.TelegramAccount)
             .SingleAsync(x => x.TelegramAccount!.TelegramId == telegramId);
 
@@ -827,10 +825,17 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
         var _response4 = await _client.PostAsJsonAsync("/api/v1/telegram/webhook",
             updateWithLearningLanguage2);
 
-        await db.Entry(user).ReloadAsync();
+        var userReloaded = await db.Users
+            .AsNoTracking()
+            .Include(x => x.TelegramAccount)
+            .SingleAsync(x => x.TelegramAccount!.TelegramId == telegramId);
 
-        Assert.Equal(LanguageCode.Nl, user.LearningLanguage);        
-        Assert.Equal(currentTelegramState, user.TelegramAccount.State);
+        Assert.Equal(LanguageCode.Nl, userReloaded.LearningLanguage);        
+        Assert.Equal(LanguageCode.Ua, userReloaded.NativeLanguage);
+        Assert.Null(userReloaded.LearningLevel);
+        Assert.NotNull(userReloaded.TelegramAccount);
+        Assert.Equal(currentTelegramState, userReloaded.TelegramAccount.State);
+        Assert.Equal(countedMessages, _sender.Messages.Count);
     }
 
     [Fact]
