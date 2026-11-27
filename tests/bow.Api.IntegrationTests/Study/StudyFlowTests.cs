@@ -534,6 +534,7 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
         Assert.Equal(newUserVocabularyProcess.VocabularyItem.Text, _sender.Messages[8].Text);
     }
 
+    // Current logic accept logic with returning same word after wrong answer
     [Fact]
     public async Task TelegramStudy_WrongAnser_UpdatesProgressAndCheckErrorMsgs()
     {
@@ -596,24 +597,32 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
             .SingleAsync(x => x.UserId == telegramAccount.UserId);
 
         userVocabularyProcess.SetStage(LearningStage.After1Day);
+        var now = DateTime.UtcNow;
+        var originalLastReviewAt = now.AddDays(-1);
+        var originalNextReviewAt = now;
+        userVocabularyProcess.SetLastReviewedAt(originalLastReviewAt);
+        userVocabularyProcess.SetNextReviewAt(originalNextReviewAt);
         await db.SaveChangesAsync();
 
-        var correctAnswer = await db.VocabularyTranslations
-            .Where(x => 
-                x.TranslationFromId == userVocabularyProcess.VocabularyItemId
-                && x.TranslationTo.Language == LanguageCode.Ua)
-            .Select(x => x.TranslationTo.Text)
-            .FirstAsync();
-        
         var wrongAnswer = "error";
         
         var updateWithWrongAnswer = TelegramUpdates.Message(wrongAnswer, 
             telegramId, userName);
 
+        var messageCountBeforeAnswer = _sender.Messages.Count;
+
+        var timeBeforeWronAnswer = DateTime.UtcNow;
+
         var _response6 = await _client.PostAsJsonAsync("/api/v1/telegram/webhook",
             updateWithWrongAnswer);
 
-        await db.Entry(telegramAccount).ReloadAsync();
+        var timeAfterWrongAnswwer = DateTime.UtcNow;
+
+        var telegramAccountReloaded = await db.TelegramAccounts
+            .AsNoTracking()
+            .Where(telegarmAccount => telegarmAccount.TelegramId == telegramId)
+            .Include(TelegramAccount => TelegramAccount.User)
+            .SingleOrDefaultAsync();
 
         var translations = await db.VocabularyTranslations
             .Where(x => 
@@ -630,13 +639,44 @@ public sealed class StudyFlowTests : IClassFixture<PostgresFixture>
             .SingleAsync(x => 
                 x.UserId == telegramAccount.UserId
                 && x.Status == UserVocabularyProgressStatus.waiting_answer);
+
         
-        Assert.Equal(wrongAnswerResponse, _sender.Messages[7].Text);
+        var newMessage = _sender.Messages
+            .Skip(messageCountBeforeAnswer)
+            .ToArray();
+
+        Assert.Collection(
+            newMessage,
+            message =>
+            {
+                Assert.Equal(telegramId, message.TelegramId);
+                Assert.Equal(wrongAnswerResponse, message.Text);
+            },
+            message =>
+            {
+                Assert.Equal(telegramId, message.TelegramId);
+                Assert.Equal(newUserVocabularyProcess.VocabularyItem.Text, message.Text);
+            }
+        );
+        Assert.NotNull(telegramAccountReloaded);
+        Assert.Equal(TelegramUserState.SubmitAnswer, telegramAccountReloaded.State);
         Assert.Equal(LearningStage.NotStarted, newUserVocabularyProcess.Stage);
         Assert.Equal(userVocabularyProcess.Id, newUserVocabularyProcess.Id);
-        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, newUserVocabularyProcess.Status);
-        Assert.Equal(TelegramUserState.SubmitAnswer, telegramAccount.State);
-        Assert.Equal(newUserVocabularyProcess.VocabularyItem.Text, _sender.Messages[8].Text);
+        Assert.Equal(UserVocabularyProgressStatus.waiting_answer, 
+            newUserVocabularyProcess.Status);
+        Assert.NotNull(newUserVocabularyProcess.LastReviewedAt);
+        Assert.InRange(
+            newUserVocabularyProcess.LastReviewedAt.Value,
+            timeBeforeWronAnswer,
+            timeAfterWrongAnswwer
+        );
+        Assert.NotEqual(originalLastReviewAt, newUserVocabularyProcess.LastReviewedAt);
+        Assert.InRange(
+            newUserVocabularyProcess.NextReviewAt,
+            timeBeforeWronAnswer,
+            timeAfterWrongAnswwer
+        );
+        Assert.NotEqual(originalNextReviewAt, newUserVocabularyProcess.NextReviewAt);
     }
 
     [Fact]
